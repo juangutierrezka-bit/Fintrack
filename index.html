@@ -1,0 +1,488 @@
+<!DOCTYPE html>
+<html lang="es">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
+  <title>Fintrack</title>
+  <meta name="mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <meta name="apple-mobile-web-app-title" content="Fintrack" />
+  <meta name="theme-color" content="#0D0D0D" />
+  <link rel="manifest" href="manifest.json" />
+  <link rel="preconnect" href="https://fonts.googleapis.com" />
+  <link href="https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;700;900&family=DM+Mono:wght@300;400;500&display=swap" rel="stylesheet" />
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
+  <script src="https://cdnjs.cloudflare.com/ajax/libs/babel-standalone/7.23.2/babel.min.js"></script>
+  <style>
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+    body { background: #0D0D0D; }
+    ::-webkit-scrollbar { width: 4px; }
+    ::-webkit-scrollbar-track { background: #0D0D0D; }
+    ::-webkit-scrollbar-thumb { background: #333; border-radius: 2px; }
+  </style>
+</head>
+<body>
+  <div id="root"></div>
+  <script type="text/babel">
+    const { useState, useMemo, useEffect, useRef, useCallback } = React;
+
+    const WEBHOOK_URL = "https://hook.us2.make.com/van41akwzhrpby93ura224uch3l3w7n6";
+    const POLL_INTERVAL = 15000;
+    const STORAGE_KEY_EXP = "fintrack:expenses";
+    const STORAGE_KEY_BUD = "fintrack:budgets";
+
+    const CATEGORIES = [
+      { id: "food",          label: "Comida",         emoji: "🍽️", color: "#FF6B6B" },
+      { id: "transport",     label: "Transporte",      emoji: "🚗", color: "#4ECDC4" },
+      { id: "entertainment", label: "Entretenimiento", emoji: "🎬", color: "#FFE66D" },
+      { id: "health",        label: "Salud",           emoji: "💊", color: "#A8E6CF" },
+      { id: "shopping",      label: "Compras",         emoji: "🛍️", color: "#C3A6FF" },
+      { id: "services",      label: "Servicios",       emoji: "💡", color: "#FFB347" },
+      { id: "travel",        label: "Viajes",          emoji: "✈️", color: "#87CEEB" },
+      { id: "other",         label: "Otros",           emoji: "📦", color: "#D3D3D3" },
+    ];
+
+    const MONTHS = ["Ene","Feb","Mar","Abr","May","Jun","Jul","Ago","Sep","Oct","Nov","Dic"];
+
+    const DEFAULT_BUDGETS = {
+      food: 150000, transport: 80000, entertainment: 40000,
+      health: 50000, shopping: 100000, services: 60000, travel: 200000, other: 30000,
+    };
+
+    function formatCLP(n) {
+      return new Intl.NumberFormat("es-CL", { style: "currency", currency: "CLP", maximumFractionDigits: 0 }).format(n);
+    }
+
+    function guessCategory(text) {
+      const t = text.toLowerCase();
+      if (/jumbo|lider|unimarc|santa isabel|tottus|acuenta|rappi|pedidosya|uber eats|restauran|cafe|pizza|sushi|supermercado/i.test(t)) return "food";
+      if (/uber|cabify|didi|bencina|copec|shell|enex|payu.*uber|uber.?trip|combustible/i.test(t)) return "transport";
+      if (/netflix|spotify|hbo|disney|paramount|apple.*tv|cine|hoyts|steam/i.test(t)) return "entertainment";
+      if (/farmacia|ahumada|cruz verde|salcobrand|medic|clinica|isapre|dentist/i.test(t)) return "health";
+      if (/falabella|paris|ripley|zara|amazon|mercadolibre|shein/i.test(t)) return "shopping";
+      if (/enel|entel|movistar|claro|vtr|internet|agua|arriendo|condominio/i.test(t)) return "services";
+      if (/latam|sky|jetsmart|hotel|airbnb|booking/i.test(t)) return "travel";
+      return "other";
+    }
+
+    function parseSantander(text) {
+      const amountMatch = text.match(/Transacci[oó]n por \$\s?([\d\.]+)/i);
+      const amount = amountMatch ? parseFloat(amountMatch[1].replace(/\./g, "")) : 0;
+      const merchantMatch = text.match(/en\s+([^,]+),\s+el\s+\d{2}-\d{2}-\d{4}/i);
+      let desc = merchantMatch ? merchantMatch[1].replace(/\*+\s*/g, "").trim() : "Cargo Santander";
+      const dateMatch = text.match(/el\s+(\d{2})-(\d{2})-(\d{4})/i);
+      let date = new Date().toISOString().split("T")[0];
+      if (dateMatch) date = `${dateMatch[3]}-${dateMatch[2]}-${dateMatch[1]}`;
+      return { amount, desc, date, category: guessCategory(text + " " + desc) };
+    }
+
+    function parseBancoChile(text) {
+      const amountMatch = text.match(/\$\s?([\d\.]+)/);
+      const amount = amountMatch ? parseFloat(amountMatch[1].replace(/\./g, "")) : 0;
+      const merchantMatch = text.match(/en\s+([^\.\n,]+)/i);
+      const desc = merchantMatch ? merchantMatch[1].trim() : "Cargo Banco de Chile";
+      const date = new Date().toISOString().split("T")[0];
+      return { amount, desc, date, category: guessCategory(text) };
+    }
+
+    function parseNotification(source, text) {
+      if (source === "bancochile") return parseBancoChile(text);
+      return parseSantander(text);
+    }
+
+    function App() {
+      const [expenses, setExpensesState] = useState([]);
+      const [budgets, setBudgetsState]   = useState(DEFAULT_BUDGETS);
+      const [loaded, setLoaded]          = useState(false);
+      const [view, setView]              = useState("dashboard");
+      const [selectedMonth, setSelectedMonth] = useState(new Date().getMonth() + 1);
+      const [form, setForm]              = useState({ desc: "", amount: "", category: "food", date: new Date().toISOString().split("T")[0] });
+      const [showForm, setShowForm]      = useState(false);
+      const [editBudget, setEditBudget]  = useState(false);
+      const [notif, setNotif]            = useState(null);
+      const [webhookStatus, setWebhookStatus] = useState("listening");
+      const [lastReceived, setLastReceived]   = useState(null);
+      const processedIds = useRef(new Set());
+
+      // ── localStorage persistence ──────────────────────────────────────────
+      useEffect(() => {
+        try {
+          const exp = localStorage.getItem(STORAGE_KEY_EXP);
+          const bud = localStorage.getItem(STORAGE_KEY_BUD);
+          if (exp) setExpensesState(JSON.parse(exp));
+          if (bud) setBudgetsState(JSON.parse(bud));
+        } catch(e) {}
+        setLoaded(true);
+      }, []);
+
+      const setExpenses = useCallback((updater) => {
+        setExpensesState(prev => {
+          const next = typeof updater === "function" ? updater(prev) : updater;
+          try { localStorage.setItem(STORAGE_KEY_EXP, JSON.stringify(next)); } catch(e) {}
+          return next;
+        });
+      }, []);
+
+      const setBudgets = useCallback((updater) => {
+        setBudgetsState(prev => {
+          const next = typeof updater === "function" ? updater(prev) : updater;
+          try { localStorage.setItem(STORAGE_KEY_BUD, JSON.stringify(next)); } catch(e) {}
+          return next;
+        });
+      }, []);
+
+      const notify = useCallback((msg, type = "success") => {
+        setNotif({ msg, type });
+        setTimeout(() => setNotif(null), 4000);
+      }, []);
+
+      const addExpenseObj = useCallback((obj) => {
+        const d = new Date(obj.date);
+        const newExp = { id: Date.now(), ...obj, month: d.getMonth() + 1, auto: obj.auto ?? false };
+        setExpenses(prev => [newExp, ...prev]);
+        return newExp;
+      }, [setExpenses]);
+
+      const addExpenseFromForm = () => {
+        if (!form.desc || !form.amount) return;
+        addExpenseObj({ desc: form.desc, amount: parseFloat(form.amount), category: form.category, date: form.date });
+        setForm({ desc: "", amount: "", category: "food", date: new Date().toISOString().split("T")[0] });
+        setShowForm(false);
+        notify("✅ Gasto registrado");
+      };
+
+      const deleteExpense = (id) => {
+        setExpenses(prev => prev.filter(e => e.id !== id));
+        notify("🗑️ Gasto eliminado");
+      };
+
+      // ── Webhook polling ───────────────────────────────────────────────────
+      useEffect(() => {
+        const poll = async () => {
+          try {
+            const res = await fetch(WEBHOOK_URL, {
+              method: "POST",
+              headers: { "Content-Type": "application/json" },
+              body: JSON.stringify({ action: "poll" }),
+            });
+            if (!res.ok) throw new Error();
+            const data = await res.json().catch(() => null);
+            if (!data) { setWebhookStatus("listening"); return; }
+            if (data.id && !processedIds.current.has(data.id) && data.text) {
+              processedIds.current.add(data.id);
+              const parsed = parseNotification(data.source || "santander", data.text);
+              if (parsed.amount > 0) {
+                const exp = addExpenseObj({ ...parsed, auto: true });
+                setLastReceived(exp);
+                setWebhookStatus("received");
+                notify(`🏦 Cargo automático: ${formatCLP(parsed.amount)} — ${parsed.desc}`);
+                setTimeout(() => setWebhookStatus("listening"), 4000);
+              }
+            } else {
+              setWebhookStatus("listening");
+            }
+          } catch {
+            setWebhookStatus("error");
+            setTimeout(() => setWebhookStatus("listening"), 8000);
+          }
+        };
+        poll();
+        const iv = setInterval(poll, POLL_INTERVAL);
+        return () => clearInterval(iv);
+      }, [addExpenseObj, notify]);
+
+      // ── Derived ───────────────────────────────────────────────────────────
+      const monthExpenses = useMemo(() => expenses.filter(e => e.month === selectedMonth), [expenses, selectedMonth]);
+      const prevExpenses  = useMemo(() => expenses.filter(e => e.month === selectedMonth - 1), [expenses, selectedMonth]);
+      const totalMonth    = useMemo(() => monthExpenses.reduce((s,e) => s+e.amount, 0), [monthExpenses]);
+      const totalPrev     = useMemo(() => prevExpenses.reduce((s,e) => s+e.amount, 0), [prevExpenses]);
+      const byCategory    = useMemo(() => {
+        const r = {}; CATEGORIES.forEach(c => r[c.id] = 0);
+        monthExpenses.forEach(e => r[e.category] = (r[e.category]||0) + e.amount);
+        return r;
+      }, [monthExpenses]);
+
+      const totalBudget   = Object.values(budgets).reduce((s,v) => s+v, 0);
+      const monthDiff     = totalPrev > 0 ? ((totalMonth - totalPrev)/totalPrev)*100 : 0;
+      const overspent     = CATEGORIES.filter(c => byCategory[c.id] > (budgets[c.id]||0) && byCategory[c.id] > 0);
+
+      const statusCfg = {
+        listening: { color: "#4ECDC4", label: "Escuchando banco...", pulse: true },
+        received:  { color: "#A8E6CF", label: "¡Cargo recibido!",   pulse: false },
+        error:     { color: "#FF6B6B", label: "Sin conexión",        pulse: false },
+      }[webhookStatus] || { color: "#555", label: "Conectando...", pulse: false };
+
+      if (!loaded) return React.createElement("div", {
+        style: { minHeight:"100vh", background:"#0D0D0D", display:"flex", alignItems:"center", justifyContent:"center", fontFamily:"monospace", color:"#555", fontSize:13 }
+      }, "Cargando...");
+
+      const css = `
+        .nav-btn { background:none; border:none; cursor:pointer; padding:10px 16px; border-radius:6px; font-family:'DM Mono',monospace; font-size:11px; letter-spacing:1px; transition:all 0.2s; color:#888; }
+        .nav-btn.active { background:#F5F0E8; color:#0D0D0D; }
+        .nav-btn:hover:not(.active) { color:#F5F0E8; background:#1A1A1A; }
+        .card { background:#141414; border:1px solid #222; border-radius:12px; padding:20px; }
+        .btn-primary { background:#C8B560; color:#0D0D0D; border:none; border-radius:8px; padding:10px 20px; font-family:'DM Mono',monospace; font-size:12px; letter-spacing:1px; cursor:pointer; font-weight:500; transition:all 0.2s; }
+        .btn-primary:hover { background:#D4C470; }
+        .btn-ghost { background:none; border:1px solid #333; color:#888; border-radius:8px; padding:8px 16px; font-family:'DM Mono',monospace; font-size:11px; cursor:pointer; transition:all 0.2s; }
+        .btn-ghost:hover { border-color:#888; color:#F5F0E8; }
+        .input-field { background:#1A1A1A; border:1px solid #2A2A2A; border-radius:8px; padding:10px 14px; color:#F5F0E8; font-family:'DM Mono',monospace; font-size:13px; width:100%; transition:border 0.2s; }
+        .input-field:focus { outline:none; border-color:#C8B560; }
+        .exp-row { display:flex; align-items:center; gap:12px; padding:12px 0; border-bottom:1px solid #1A1A1A; transition:all 0.2s; }
+        .exp-row:last-child { border-bottom:none; }
+        .del-btn { background:none; border:none; cursor:pointer; color:#444; font-size:14px; padding:4px; border-radius:4px; transition:color 0.2s; opacity:0; }
+        .exp-row:hover .del-btn { opacity:1; color:#FF6B6B; }
+        .tag { display:inline-block; padding:2px 8px; border-radius:4px; font-size:10px; font-family:'DM Mono',monospace; }
+        .auto-badge { background:#4ECDC422; color:#4ECDC4; border:1px solid #4ECDC444; padding:1px 6px; border-radius:4px; font-size:9px; font-family:'DM Mono',monospace; }
+        .notif { position:fixed; bottom:24px; right:16px; left:16px; padding:14px 18px; border-radius:10px; font-family:'DM Mono',monospace; font-size:12px; z-index:1000; animation:slideUp 0.3s ease; background:#1E1E1E; border:1px solid #333; }
+        @keyframes slideUp { from{opacity:0;transform:translateY(10px)} to{opacity:1;transform:translateY(0)} }
+        @keyframes pulse { 0%,100%{opacity:1} 50%{opacity:0.3} }
+        .pulse { animation:pulse 2s infinite; }
+        .modal-bg { position:fixed; inset:0; background:rgba(0,0,0,0.85); z-index:100; display:flex; align-items:flex-end; justify-content:center; backdrop-filter:blur(4px); }
+        .modal { background:#141414; border:1px solid #2A2A2A; border-radius:20px 20px 0 0; padding:28px 24px 40px; width:100%; }
+        .month-pill { padding:6px 14px; border-radius:20px; font-family:'DM Mono',monospace; font-size:11px; cursor:pointer; border:1px solid #2A2A2A; background:none; color:#666; transition:all 0.2s; }
+        .month-pill.sel { background:#C8B560; color:#0D0D0D; border-color:#C8B560; }
+        select.input-field option { background:#1A1A1A; }
+      `;
+
+      return React.createElement(React.Fragment, null,
+        React.createElement("style", null, css),
+        React.createElement("div", { style: { fontFamily:"'Georgia',serif", minHeight:"100vh", background:"#0D0D0D", color:"#F5F0E8", paddingBottom: 80 } },
+
+          // Header
+          React.createElement("div", { style: { borderBottom:"1px solid #1A1A1A", padding:"0 16px", position:"sticky", top:0, background:"#0D0D0D", zIndex:50 } },
+            React.createElement("div", { style: { display:"flex", alignItems:"center", justifyContent:"space-between", height:56 } },
+              React.createElement("div", { style: { display:"flex", alignItems:"center", gap:10 } },
+                React.createElement("span", { style: { fontSize:20 } }, "◈"),
+                React.createElement("span", { style: { fontFamily:"'Playfair Display',serif", fontSize:17, fontWeight:700, letterSpacing:1 } }, "FINTRACK"),
+                React.createElement("div", { style: { display:"flex", alignItems:"center", gap:5, padding:"3px 10px", borderRadius:20, background:"#1A1A1A", border:"1px solid #222" } },
+                  React.createElement("div", { className: statusCfg.pulse ? "pulse" : "", style: { width:6, height:6, borderRadius:"50%", background:statusCfg.color } }),
+                  React.createElement("span", { style: { fontFamily:"'DM Mono',monospace", fontSize:9, color:"#666" } }, statusCfg.label)
+                )
+              )
+            )
+          ),
+
+          // Content
+          React.createElement("div", { style: { padding:"20px 16px" } },
+
+            // Month pills
+            React.createElement("div", { style: { display:"flex", gap:6, marginBottom:20, flexWrap:"wrap" } },
+              [1,2,3,4,5,6,7,8,9,10,11,12].filter(m => m <= new Date().getMonth()+1).slice(-4).map(m =>
+                React.createElement("button", { key:m, className:`month-pill ${selectedMonth===m?"sel":""}`, onClick:()=>setSelectedMonth(m) },
+                  MONTHS[m-1]
+                )
+              )
+            ),
+
+            // DASHBOARD
+            view === "dashboard" && React.createElement("div", null,
+              React.createElement("div", { style: { display:"grid", gridTemplateColumns:"1fr 1fr", gap:12, marginBottom:16 } },
+                React.createElement("div", { className:"card" },
+                  React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:6 } }, "GASTO TOTAL"),
+                  React.createElement("div", { style: { fontFamily:"'Playfair Display',serif", fontSize:22, fontWeight:700 } }, formatCLP(totalMonth)),
+                  totalPrev > 0 && React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color: monthDiff>0?"#FF6B6B":"#A8E6CF", marginTop:4 } },
+                    `${monthDiff>0?"▲":"▼"} ${Math.abs(monthDiff).toFixed(1)}%`
+                  )
+                ),
+                React.createElement("div", { className:"card" },
+                  React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:6 } }, "DISPONIBLE"),
+                  React.createElement("div", { style: { fontFamily:"'Playfair Display',serif", fontSize:22, fontWeight:700, color: totalMonth>totalBudget?"#FF6B6B":"#A8E6CF" } }, formatCLP(totalBudget-totalMonth)),
+                  React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#555", marginTop:4 } }, totalMonth>totalBudget?"⚠ Excedido":"del presupuesto")
+                )
+              ),
+
+              lastReceived && React.createElement("div", { className:"card", style: { marginBottom:14, borderColor:"#4ECDC444", background:"#071212" } },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#4ECDC4", letterSpacing:1, marginBottom:4 } }, "🤖 ÚLTIMO CARGO AUTOMÁTICO"),
+                React.createElement("div", { style: { display:"flex", justifyContent:"space-between", fontFamily:"'DM Mono',monospace", fontSize:13 } },
+                  React.createElement("span", { style: { color:"#CCC" } }, lastReceived.desc),
+                  React.createElement("span", { style: { color:"#4ECDC4" } }, formatCLP(lastReceived.amount))
+                )
+              ),
+
+              React.createElement("button", { className:"btn-primary", style: { width:"100%", marginBottom:16 }, onClick:()=>setShowForm(true) }, "+ Agregar gasto manual"),
+
+              overspent.length > 0 && React.createElement("div", { className:"card", style: { marginBottom:14, borderColor:"#FF6B6B44", background:"#1A0A0A" } },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#FF6B6B", letterSpacing:1, marginBottom:8 } }, "⚠ CATEGORÍAS EXCEDIDAS"),
+                overspent.map(c => React.createElement("div", { key:c.id, style: { display:"flex", justifyContent:"space-between", fontSize:13, fontFamily:"'DM Mono',monospace", padding:"3px 0", color:"#CCC" } },
+                  React.createElement("span", null, `${c.emoji} ${c.label}`),
+                  React.createElement("span", { style: { color:"#FF6B6B" } }, `+${formatCLP(byCategory[c.id]-budgets[c.id])}`)
+                ))
+              ),
+
+              React.createElement("div", { className:"card" },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:14 } }, "POR CATEGORÍA"),
+                CATEGORIES.filter(c => byCategory[c.id]>0).sort((a,b)=>byCategory[b.id]-byCategory[a.id]).map(cat => {
+                  const pct = Math.min((byCategory[cat.id]/(budgets[cat.id]||1))*100, 100);
+                  const over = byCategory[cat.id] > (budgets[cat.id]||0);
+                  return React.createElement("div", { key:cat.id, style: { marginBottom:12 } },
+                    React.createElement("div", { style: { display:"flex", justifyContent:"space-between", marginBottom:4 } },
+                      React.createElement("span", { style: { fontSize:13, fontFamily:"'DM Mono',monospace" } }, `${cat.emoji} ${cat.label}`),
+                      React.createElement("span", { style: { fontSize:13, fontFamily:"'DM Mono',monospace", color: over?"#FF6B6B":"#F5F0E8" } }, formatCLP(byCategory[cat.id]))
+                    ),
+                    React.createElement("div", { style: { background:"#1E1E1E", borderRadius:3, height:5, overflow:"hidden" } },
+                      React.createElement("div", { style: { width:`${pct}%`, height:5, borderRadius:3, background: over?"#FF6B6B":cat.color, transition:"width 0.6s ease" } })
+                    )
+                  );
+                })
+              )
+            ),
+
+            // EXPENSES
+            view === "expenses" && React.createElement("div", { className:"card" },
+              React.createElement("div", { style: { display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16 } },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1 } }, `${monthExpenses.length} TRANSACCIONES`),
+                React.createElement("button", { className:"btn-primary", onClick:()=>setShowForm(true) }, "+ Agregar")
+              ),
+              monthExpenses.length === 0 && React.createElement("div", { style: { textAlign:"center", padding:"30px 0", color:"#444", fontFamily:"'DM Mono',monospace", fontSize:12 } }, "Sin gastos este mes"),
+              [...monthExpenses].sort((a,b)=>b.id-a.id).map(exp => {
+                const cat = CATEGORIES.find(c => c.id===exp.category);
+                return React.createElement("div", { key:exp.id, className:"exp-row" },
+                  React.createElement("div", { style: { width:34, height:34, borderRadius:8, background:cat.color+"22", display:"flex", alignItems:"center", justifyContent:"center", fontSize:16, flexShrink:0 } }, cat.emoji),
+                  React.createElement("div", { style: { flex:1, minWidth:0 } },
+                    React.createElement("div", { style: { display:"flex", alignItems:"center", gap:5, marginBottom:2 } },
+                      React.createElement("span", { style: { fontSize:13, fontFamily:"'DM Mono',monospace", color:"#EEE", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" } }, exp.desc),
+                      exp.auto && React.createElement("span", { className:"auto-badge" }, "🤖")
+                    ),
+                    React.createElement("div", { style: { fontSize:10, color:"#555", fontFamily:"'DM Mono',monospace" } },
+                      exp.date, " · ",
+                      React.createElement("span", { className:"tag", style: { background:cat.color+"22", color:cat.color } }, cat.label)
+                    )
+                  ),
+                  React.createElement("div", { style: { fontSize:14, fontFamily:"'DM Mono',monospace", fontWeight:500, flexShrink:0 } }, formatCLP(exp.amount)),
+                  React.createElement("button", { className:"del-btn", onClick:()=>deleteExpense(exp.id) }, "✕")
+                );
+              })
+            ),
+
+            // BUDGET
+            view === "budget" && React.createElement("div", { className:"card" },
+              React.createElement("div", { style: { display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:16 } },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1 } }, "PRESUPUESTO MENSUAL"),
+                React.createElement("button", { className:"btn-ghost", onClick:()=>setEditBudget(!editBudget) }, editBudget?"✓ Guardar":"✎ Editar")
+              ),
+              CATEGORIES.map(cat => {
+                const spent = byCategory[cat.id]||0;
+                const budget = budgets[cat.id]||0;
+                const pct = budget>0 ? Math.min((spent/budget)*100,100) : 0;
+                const over = spent>budget && budget>0;
+                return React.createElement("div", { key:cat.id, style: { marginBottom:16 } },
+                  React.createElement("div", { style: { display:"flex", justifyContent:"space-between", alignItems:"center", marginBottom:5 } },
+                    React.createElement("span", { style: { fontSize:13, fontFamily:"'DM Mono',monospace" } }, `${cat.emoji} ${cat.label}`),
+                    React.createElement("div", { style: { display:"flex", alignItems:"center", gap:8 } },
+                      React.createElement("span", { style: { fontSize:11, color: over?"#FF6B6B":"#A8E6CF", fontFamily:"'DM Mono',monospace" } }, formatCLP(spent)),
+                      editBudget
+                        ? React.createElement("input", { className:"input-field", type:"number", value:budgets[cat.id], onChange:e=>setBudgets(p=>({...p,[cat.id]:+e.target.value})), style:{ width:110, textAlign:"right", padding:"4px 8px" } })
+                        : React.createElement("span", { style: { fontSize:11, color:"#444", fontFamily:"'DM Mono',monospace" } }, `/ ${formatCLP(budget)}`)
+                    )
+                  ),
+                  React.createElement("div", { style: { background:"#1E1E1E", borderRadius:3, height:4 } },
+                    React.createElement("div", { style: { width:`${pct}%`, height:4, borderRadius:3, background: over?"#FF6B6B":cat.color, transition:"width 0.5s" } })
+                  )
+                );
+              }),
+              React.createElement("div", { style: { borderTop:"1px solid #222", paddingTop:14, marginTop:6, display:"flex", justifyContent:"space-between" } },
+                React.createElement("span", { style: { fontFamily:"'DM Mono',monospace", fontSize:11, color:"#888" } }, "TOTAL"),
+                React.createElement("span", { style: { fontFamily:"'Playfair Display',serif", fontSize:18, color:"#C8B560" } }, formatCLP(totalBudget))
+              )
+            ),
+
+            // ANALYSIS
+            view === "analysis" && React.createElement("div", { style: { display:"grid", gap:14 } },
+              React.createElement("div", { className:"card" },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:14 } }, "COMPARATIVA MENSUAL"),
+                [1,2,3,4,5,6,7,8,9,10,11,12].filter(m => expenses.some(e=>e.month===m)).map(m => {
+                  const total = expenses.filter(e=>e.month===m).reduce((s,e)=>s+e.amount,0);
+                  const maxT = Math.max(...[...new Set(expenses.map(e=>e.month))].map(mm=>expenses.filter(e=>e.month===mm).reduce((s,e)=>s+e.amount,0)),1);
+                  return React.createElement("div", { key:m, style: { marginBottom:12 } },
+                    React.createElement("div", { style: { display:"flex", justifyContent:"space-between", marginBottom:5 } },
+                      React.createElement("span", { style: { fontFamily:"'DM Mono',monospace", fontSize:12, color: m===selectedMonth?"#C8B560":"#888" } }, `${MONTHS[m-1]} 2026`),
+                      React.createElement("span", { style: { fontFamily:"'DM Mono',monospace", fontSize:12, color: m===selectedMonth?"#F5F0E8":"#666" } }, formatCLP(total))
+                    ),
+                    React.createElement("div", { style: { background:"#1E1E1E", borderRadius:3, height:7 } },
+                      React.createElement("div", { style: { width:`${(total/maxT)*100}%`, height:7, borderRadius:3, background: m===selectedMonth?"#C8B560":"#333", transition:"width 0.5s" } })
+                    )
+                  );
+                })
+              ),
+              React.createElement("div", { className:"card" },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:14 } }, `TOP GASTOS — ${MONTHS[selectedMonth-1]}`),
+                [...monthExpenses].sort((a,b)=>b.amount-a.amount).slice(0,5).map((exp,i) => {
+                  const cat = CATEGORIES.find(c=>c.id===exp.category);
+                  return React.createElement("div", { key:exp.id, style: { display:"flex", alignItems:"center", gap:10, padding:"9px 0", borderBottom:"1px solid #1A1A1A" } },
+                    React.createElement("span", { style: { fontFamily:"'Playfair Display',serif", fontSize:20, color:"#333", width:24 } }, i+1),
+                    React.createElement("span", { style: { fontSize:15 } }, cat.emoji),
+                    React.createElement("div", { style: { flex:1, minWidth:0 } },
+                      React.createElement("div", { style: { fontFamily:"'DM Mono',monospace", fontSize:12, color:"#DDD", overflow:"hidden", textOverflow:"ellipsis", whiteSpace:"nowrap" } }, exp.desc),
+                      React.createElement("div", { style: { fontFamily:"'DM Mono',monospace", fontSize:10, color:"#555" } }, exp.date)
+                    ),
+                    React.createElement("span", { style: { fontFamily:"'Playfair Display',serif", fontSize:15, color:"#C8B560", flexShrink:0 } }, formatCLP(exp.amount))
+                  );
+                }),
+                monthExpenses.length===0 && React.createElement("div", { style: { color:"#444", fontFamily:"'DM Mono',monospace", fontSize:12, textAlign:"center", padding:20 } }, "Sin datos")
+              ),
+              React.createElement("div", { className:"card" },
+                React.createElement("div", { style: { fontSize:10, fontFamily:"'DM Mono',monospace", color:"#666", letterSpacing:1, marginBottom:14 } }, "DISTRIBUCIÓN"),
+                React.createElement("div", { style: { display:"grid", gridTemplateColumns:"1fr 1fr", gap:8 } },
+                  CATEGORIES.filter(c=>byCategory[c.id]>0).sort((a,b)=>byCategory[b.id]-byCategory[a.id]).map(cat => {
+                    const pct = totalMonth>0 ? ((byCategory[cat.id]/totalMonth)*100).toFixed(1) : 0;
+                    return React.createElement("div", { key:cat.id, style: { display:"flex", alignItems:"center", gap:8, padding:"8px 10px", background:"#0F0F0F", borderRadius:8 } },
+                      React.createElement("div", { style: { width:3, height:32, borderRadius:2, background:cat.color, flexShrink:0 } }),
+                      React.createElement("div", null,
+                        React.createElement("div", { style: { fontFamily:"'DM Mono',monospace", fontSize:10, color:"#888" } }, `${cat.emoji} ${cat.label}`),
+                        React.createElement("div", { style: { fontFamily:"'Playfair Display',serif", fontSize:15 } }, `${pct}%`)
+                      )
+                    );
+                  })
+                )
+              )
+            )
+          ),
+
+          // Bottom nav
+          React.createElement("div", { style: { position:"fixed", bottom:0, left:0, right:0, background:"#0D0D0D", borderTop:"1px solid #1A1A1A", display:"flex", justifyContent:"space-around", padding:"10px 0 20px" } },
+            [["dashboard","Panel","◈"],["expenses","Gastos","≡"],["budget","Presupuesto","◎"],["analysis","Análisis","◇"]].map(([k,l,icon]) =>
+              React.createElement("button", { key:k, className:`nav-btn ${view===k?"active":""}`, onClick:()=>setView(k), style:{ display:"flex", flexDirection:"column", alignItems:"center", gap:2, padding:"6px 12px" } },
+                React.createElement("span", { style: { fontSize:16 } }, icon),
+                React.createElement("span", { style: { fontSize:9 } }, l)
+              )
+            )
+          ),
+
+          // Modal
+          showForm && React.createElement("div", { className:"modal-bg", onClick:e=>e.target===e.currentTarget&&setShowForm(false) },
+            React.createElement("div", { className:"modal" },
+              React.createElement("div", { style: { fontFamily:"'Playfair Display',serif", fontSize:20, fontWeight:700, marginBottom:20 } }, "Nuevo gasto"),
+              React.createElement("div", { style: { display:"flex", flexDirection:"column", gap:12 } },
+                React.createElement("input", { className:"input-field", placeholder:"Descripción", value:form.desc, onChange:e=>setForm(p=>({...p,desc:e.target.value})) }),
+                React.createElement("input", { className:"input-field", type:"number", placeholder:"Monto en CLP", value:form.amount, onChange:e=>setForm(p=>({...p,amount:e.target.value})) }),
+                React.createElement("select", { className:"input-field", value:form.category, onChange:e=>setForm(p=>({...p,category:e.target.value})) },
+                  CATEGORIES.map(c => React.createElement("option", { key:c.id, value:c.id }, `${c.emoji} ${c.label}`))
+                ),
+                React.createElement("input", { className:"input-field", type:"date", value:form.date, onChange:e=>setForm(p=>({...p,date:e.target.value})) }),
+                React.createElement("div", { style: { display:"flex", gap:10, marginTop:6 } },
+                  React.createElement("button", { className:"btn-primary", style:{ flex:1 }, onClick:addExpenseFromForm }, "Guardar"),
+                  React.createElement("button", { className:"btn-ghost", onClick:()=>setShowForm(false) }, "Cancelar")
+                )
+              )
+            )
+          ),
+
+          // Toast
+          notif && React.createElement("div", { className:"notif", style: { borderColor: notif.type==="error"?"#FF6B6B44":"#C8B56044", color: notif.type==="error"?"#FF6B6B":"#C8B560" } }, notif.msg)
+        )
+      );
+    }
+
+    ReactDOM.createRoot(document.getElementById("root")).render(React.createElement(App));
+  </script>
+
+  <script>
+    // Service Worker para PWA
+    if ('serviceWorker' in navigator) {
+      navigator.serviceWorker.register('/sw.js').catch(() => {});
+    }
+  </script>
+</body>
+</html>
